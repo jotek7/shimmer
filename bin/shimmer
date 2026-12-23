@@ -1,0 +1,649 @@
+#!/bin/bash
+set -euo pipefail
+
+VERSION="0.1.0"
+SHIMMER_HOME="${SHIMMER_HOME:-${XDG_DATA_HOME:-${HOME}/.local/share}/shimmer}"
+SHIMMER_HOME="${SHIMMER_HOME%/}"
+SHIM_DIR="${SHIMMER_HOME}/shims"
+PROJECTS_DIR="${SHIMMER_HOME}/projects"
+
+die() {
+  printf 'shimmer: %s\n' "$*" >&2
+  exit 1
+}
+
+# Remove SHIM_DIR from PATH so docker, id, and fallback lookups never recurse.
+strip_shim_dir_from_path() {
+  local clean_path="" norm_shim="${SHIM_DIR%/}" d
+  local -a dirs=()
+  IFS=: read -ra dirs <<< "${PATH:-}"
+  for d in ${dirs[@]+"${dirs[@]}"}; do
+    if [[ -n "${d}" ]]; then
+      if [[ "${d%/}" == "${norm_shim}" ]] || [[ -d "${SHIM_DIR}" && "${d}" -ef "${SHIM_DIR}" ]]; then
+        continue
+      fi
+    fi
+    clean_path="${clean_path:+${clean_path}:}${d}"
+  done
+  export PATH="${clean_path}"
+}
+
+# Resolve this script to an absolute path so shim symlinks stay valid from any directory.
+resolve_self() {
+  local self="$0"
+  if [[ "${self}" != */* ]]; then
+    self="$(type -P "${self}")"
+  fi
+  local dir
+  dir="$(cd "$(dirname "${self}")" && pwd -P)"
+  printf '%s/%s\n' "${dir}" "$(basename "${self}")"
+}
+
+# Dispatch an allowlisted tool invoked through a symlink in SHIM_DIR.
+dispatch_tool() {
+  local tool="$1"
+  shift
+
+  strip_shim_dir_from_path
+
+  local real_pwd
+  real_pwd="$(pwd -P)"
+
+  # Match the longest registered project root containing real_pwd that allowlists tool.
+  local best_root="" best_container=""
+  local meta root container tools
+  if [[ -d "${PROJECTS_DIR}" ]]; then
+    for meta in "${PROJECTS_DIR}"/*; do
+      [[ -f "${meta}" ]] || continue
+      {
+        IFS= read -r root || true
+        IFS= read -r container || true
+        IFS= read -r tools || true
+      } < "${meta}"
+
+      if [[ -z "${root}" || -z "${container}" ]]; then
+        continue
+      fi
+
+      if [[ "${root}" == "/" || "${real_pwd}" == "${root}" || "${real_pwd}" == "${root}/"* ]]; then
+        if [[ " ${tools} " == *" ${tool} "* ]] && (( ${#root} > ${#best_root} )); then
+          best_root="${root}"
+          best_container="${container}"
+        fi
+      fi
+    done
+  fi
+
+  if [[ -n "${best_container}" ]]; then
+    local -a docker_flags=(-i)
+    if [[ -t 0 && -t 1 ]]; then
+      docker_flags=(-it)
+    fi
+    exec docker exec "${docker_flags[@]}" \
+      -u "$(id -u):$(id -g)" \
+      -w "${real_pwd}" \
+      "${best_container}" "${tool}" "$@"
+  fi
+
+  local target
+  if target="$(type -P "${tool}")"; then
+    exec "${target}" "$@"
+  fi
+
+  printf '%s: command not found\n' "${tool}" >&2
+  exit 127
+}
+
+# Fast path: when invoked under any name other than shimmer, act as a tool shim.
+INVOKED_NAME="${0##*/}"
+if [[ "${INVOKED_NAME}" != "shimmer" ]]; then
+  dispatch_tool "${INVOKED_NAME}" "$@"
+fi
+
+# Keep original PATH for user warnings, then strip SHIM_DIR so CLI calls always use host docker/git.
+ORIG_PATH="${PATH:-}"
+strip_shim_dir_from_path
+
+# --- CLI helpers ---
+
+sha256_short() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c1-8
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c1-8
+  else
+    die "missing required checksum tool (sha256sum or shasum)"
+  fi
+}
+
+# Derive a stable Docker-safe identifier from a canonical project directory path.
+project_id_for() {
+  local dir="$1" base hash
+  base="$(basename "${dir}" | tr -cs 'A-Za-z0-9' '-' | tr '[:upper:]' '[:lower:]')"
+  base="${base#-}"
+  base="${base%-}"
+  [[ -n "${base}" ]] || base="root"
+  hash="$(sha256_short "${dir}")"
+  printf 'shimmer-%s-%s\n' "${base}" "${hash}"
+}
+
+# Normalize commas to spaces, validate every tool name, and deduplicate.
+normalize_tools() {
+  local raw="${1//,/ }"
+  local result="" tool
+  for tool in ${raw}; do
+    if [[ "${tool}" == "." || "${tool}" == ".." || "${tool}" == "shimmer" ]]; then
+      die "invalid tool name '${tool}'"
+    fi
+    if [[ ! "${tool}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+      die "invalid tool name '${tool}'"
+    fi
+    if [[ " ${result} " != *" ${tool} "* ]]; then
+      result="${result:+${result} }${tool}"
+    fi
+  done
+  printf '%s\n' "${result}"
+}
+
+# Rebuild SHIM_DIR symlinks to match the union of all active project allowlists.
+rebuild_shims() {
+  mkdir -p "${SHIM_DIR}" "${PROJECTS_DIR}"
+
+  local self_path
+  self_path="$(resolve_self)"
+
+  local wanted="" meta root container tools tool
+  for meta in "${PROJECTS_DIR}"/*; do
+    [[ -f "${meta}" ]] || continue
+    {
+      IFS= read -r root || true
+      IFS= read -r container || true
+      IFS= read -r tools || true
+    } < "${meta}"
+    for tool in ${tools}; do
+      if [[ " ${wanted} " != *" ${tool} "* ]]; then
+        wanted="${wanted:+${wanted} }${tool}"
+      fi
+    done
+  done
+
+  # Remove stale symlinks no active project requires.
+  local entry name
+  for entry in "${SHIM_DIR}"/*; do
+    [[ -L "${entry}" ]] || continue
+    name="${entry##*/}"
+    if [[ " ${wanted} " != *" ${name} "* ]]; then
+      rm -f "${entry}"
+    fi
+  done
+
+  # Ensure every required tool points to this shimmer executable.
+  for tool in ${wanted}; do
+    ln -sf "${self_path}" "${SHIM_DIR}/${tool}"
+  done
+}
+
+# Check whether SHIM_DIR is present on PATH and warn if missing.
+warn_if_shims_not_on_path() {
+  local norm_shim="${SHIM_DIR%/}" d found=0
+  local -a dirs=()
+  IFS=: read -ra dirs <<< "${ORIG_PATH:-}"
+  for d in ${dirs[@]+"${dirs[@]}"}; do
+    if [[ -n "${d}" ]]; then
+      if [[ "${d%/}" == "${norm_shim}" ]] || [[ -d "${SHIM_DIR}" && "${d}" -ef "${SHIM_DIR}" ]]; then
+        found=1
+        break
+      fi
+    fi
+  done
+
+  if (( found == 0 )); then
+    cat >&2 <<EOF
+shimmer: warning: shim directory is not on PATH.
+Add this line to your shell profile (~/.bashrc or ~/.zshrc):
+  export PATH="${SHIM_DIR}:\${PATH}"
+EOF
+  fi
+}
+
+# Return the git common directory if dir is a git worktree whose common dir lies outside dir.
+git_external_common_dir() {
+  local dir="$1"
+  command -v git >/dev/null 2>&1 || return 0
+
+  local common_dir
+  common_dir="$(git -C "${dir}" rev-parse --git-common-dir 2>/dev/null)" || return 0
+  [[ -n "${common_dir}" ]] || return 0
+
+  if [[ "${common_dir}" != /* ]]; then
+    common_dir="$(cd "${dir}/${common_dir}" 2>/dev/null && pwd -P)" || return 0
+  else
+    common_dir="$(cd "${common_dir}" 2>/dev/null && pwd -P)" || return 0
+  fi
+
+  if [[ "${common_dir}" != "${dir}" && "${common_dir}" != "${dir}/"* ]]; then
+    printf '%s\n' "${common_dir}"
+  fi
+}
+
+# Find the registered project metadata file for a directory (exact match or enclosing root).
+find_project_meta_for_dir() {
+  local target_dir="$1"
+  local exact_meta="${PROJECTS_DIR}/$(project_id_for "${target_dir}")"
+  if [[ -f "${exact_meta}" ]]; then
+    printf '%s\n' "${exact_meta}"
+    return 0
+  fi
+
+  local best_root="" best_meta="" meta root
+  if [[ -d "${PROJECTS_DIR}" ]]; then
+    for meta in "${PROJECTS_DIR}"/*; do
+      [[ -f "${meta}" ]] || continue
+      IFS= read -r root < "${meta}" || true
+      [[ -n "${root}" ]] || continue
+      if [[ "${root}" == "/" || "${target_dir}" == "${root}" || "${target_dir}" == "${root}/"* ]]; then
+        if (( ${#root} > ${#best_root} )); then
+          best_root="${root}"
+          best_meta="${meta}"
+        fi
+      fi
+    done
+  fi
+
+  if [[ -n "${best_meta}" ]]; then
+    printf '%s\n' "${best_meta}"
+  fi
+}
+
+# --- CLI commands ---
+
+usage() {
+  cat <<EOF
+Usage: shimmer <command> [options]
+
+Commands:
+  up [path] [-C <dir>] [--tools "..."]       Build and start project container, register shims
+  down [dir | --all]                         Unregister project, rebuild shims, remove managed container
+  attach <container> [dir] [--tools "..."]   Register an already-running container
+  ls                                         List active projects and container status
+  env                                        Print PATH export line for shell setup
+  help                                       Show this help message
+  --version                                  Print shimmer version
+
+Path rules for 'shimmer up':
+  shimmer up                        Use ./Dockerfile with current directory as project root
+  shimmer up <dir>                  Use <dir>/Dockerfile with <dir> as project root
+  shimmer up <dockerfile>           Use <dockerfile> with current directory as project root
+EOF
+}
+
+cmd_up() {
+  local path_arg="" dir_override="" explicit_tools=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -C|--dir)
+        (( $# >= 2 )) || die "missing value for $1"
+        dir_override="$2"
+        shift 2
+        ;;
+      --dir=*)
+        dir_override="${1#*=}"
+        shift
+        ;;
+      --tools)
+        (( $# >= 2 )) || die "missing value for --tools"
+        explicit_tools="$2"
+        shift 2
+        ;;
+      --tools=*)
+        explicit_tools="${1#*=}"
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      --)
+        shift
+        if (( $# > 0 )); then
+          [[ -z "${path_arg}" ]] || die "unexpected argument: $1"
+          path_arg="$1"
+          shift
+        fi
+        (( $# == 0 )) || die "unexpected argument: $1"
+        ;;
+      -*)
+        die "unknown option for up: $1"
+        ;;
+      *)
+        [[ -z "${path_arg}" ]] || die "unexpected argument: $1"
+        path_arg="$1"
+        shift
+        ;;
+    esac
+  done
+
+  local dir dockerfile
+  if [[ -n "${dir_override}" ]]; then
+    [[ -d "${dir_override}" ]] || die "directory not found: ${dir_override}"
+    dir="$(cd "${dir_override}" && pwd -P)"
+  fi
+
+  if [[ -z "${path_arg}" ]]; then
+    dir="${dir:-$(pwd -P)}"
+    dockerfile="${dir}/Dockerfile"
+  elif [[ -d "${path_arg}" ]]; then
+    if [[ -n "${dir_override}" ]]; then
+      die "cannot specify both -C/--dir and a directory path"
+    fi
+    dir="$(cd "${path_arg}" && pwd -P)"
+    dockerfile="${dir}/Dockerfile"
+  elif [[ -f "${path_arg}" ]]; then
+    dir="${dir:-$(pwd -P)}"
+    dockerfile="$(cd "$(dirname "${path_arg}")" && pwd -P)/$(basename "${path_arg}")"
+  elif [[ -n "${dir_override}" && -f "${dir}/${path_arg}" ]]; then
+    dockerfile="$(cd "$(dirname "${dir}/${path_arg}")" && pwd -P)/$(basename "${path_arg}")"
+  else
+    die "path not found: ${path_arg}"
+  fi
+
+  [[ -f "${dockerfile}" ]] || die "Dockerfile not found: ${dockerfile}"
+
+  local container
+  container="$(project_id_for "${dir}")"
+
+  local -a build_args=(docker build -f "${dockerfile}" -t "${container}:latest")
+  local proxy_var
+  for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+    if [[ -n "${!proxy_var:-}" ]]; then
+      build_args+=(--build-arg "${proxy_var}=${!proxy_var}")
+    fi
+  done
+  build_args+=("${dir}")
+
+  "${build_args[@]}"
+
+  # Validate tools on the built image before starting the container so we do not orphan it on error.
+  local raw_tools="${explicit_tools}"
+  if [[ -z "${raw_tools}" ]]; then
+    raw_tools="$(docker image inspect -f '{{index .Config.Labels "shimmer.tools"}}' "${container}:latest" 2>/dev/null || true)"
+  fi
+  if [[ -z "${raw_tools}" ]]; then
+    die "no 'shimmer.tools' label found in ${dockerfile}. Add 'LABEL shimmer.tools=\"...\"' or pass --tools."
+  fi
+  local tools
+  tools="$(normalize_tools "${raw_tools}")"
+  [[ -n "${tools}" ]] || die "no valid tools declared in 'shimmer.tools'"
+
+  local image_id running_image
+  image_id="$(docker image inspect -f '{{.Id}}' "${container}:latest")"
+  running_image="$(docker inspect -f '{{if .State.Running}}{{.Image}}{{end}}' "${container}" 2>/dev/null || true)"
+
+  if [[ "${running_image}" != "${image_id}" ]]; then
+    docker rm -f "${container}" >/dev/null 2>&1 || true
+
+    local -a run_args=(
+      docker run -d
+      --name "${container}"
+      --label "shimmer.managed=true"
+      --entrypoint ""
+    )
+
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      run_args+=(--network host)
+    fi
+
+    run_args+=(-v "${dir}:${dir}" -v /tmp:/tmp)
+
+    local git_common
+    git_common="$(git_external_common_dir "${dir}")"
+    if [[ -n "${git_common}" ]]; then
+      run_args+=(-v "${git_common}:${git_common}")
+    fi
+
+    # Set a writable HOME so tools (npm, cargo, pip) work when the host UID is absent from /etc/passwd.
+    run_args+=(-e "HOME=/tmp")
+    for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+      if [[ -n "${!proxy_var:-}" ]]; then
+        run_args+=(-e "${proxy_var}=${!proxy_var}")
+      fi
+    done
+
+    run_args+=("${container}:latest" tail -f /dev/null)
+    "${run_args[@]}" >/dev/null
+  fi
+
+  register_project "${dir}" "${container}" "${tools}"
+}
+
+register_project() {
+  local dir="$1" container="$2" tools="$3"
+  local project_id
+  project_id="$(project_id_for "${dir}")"
+
+  mkdir -p "${PROJECTS_DIR}"
+  printf '%s\n%s\n%s\n' "${dir}" "${container}" "${tools}" > "${PROJECTS_DIR}/${project_id}"
+  rebuild_shims
+  warn_if_shims_not_on_path
+}
+
+cmd_attach() {
+  local container="" dir_arg="" explicit_tools=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -C|--dir)
+        (( $# >= 2 )) || die "missing value for $1"
+        dir_arg="$2"
+        shift 2
+        ;;
+      --dir=*)
+        dir_arg="${1#*=}"
+        shift
+        ;;
+      --tools)
+        (( $# >= 2 )) || die "missing value for --tools"
+        explicit_tools="$2"
+        shift 2
+        ;;
+      --tools=*)
+        explicit_tools="${1#*=}"
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for attach: $1"
+        ;;
+      *)
+        if [[ -z "${container}" ]]; then
+          container="$1"
+        elif [[ -z "${dir_arg}" ]]; then
+          dir_arg="$1"
+        else
+          die "unexpected argument: $1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  [[ -n "${container}" ]] || die "usage: shimmer attach <container> [dir] [--tools \"...\"]"
+
+  docker inspect "${container}" >/dev/null 2>&1 || die "container not found: ${container}"
+
+  local dir
+  if [[ -n "${dir_arg}" ]]; then
+    [[ -d "${dir_arg}" ]] || die "directory not found: ${dir_arg}"
+    dir="$(cd "${dir_arg}" && pwd -P)"
+  else
+    dir="$(pwd -P)"
+  fi
+
+  local raw_tools="${explicit_tools}"
+  if [[ -z "${raw_tools}" ]]; then
+    raw_tools="$(docker inspect -f '{{index .Config.Labels "shimmer.tools"}}' "${container}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${raw_tools}" ]]; then
+    die "no 'shimmer.tools' label found on container '${container}'. Pass --tools \"...\"."
+  fi
+
+  local tools
+  tools="$(normalize_tools "${raw_tools}")"
+  [[ -n "${tools}" ]] || die "no valid tools declared"
+
+  register_project "${dir}" "${container}" "${tools}"
+}
+
+remove_project_meta() {
+  local meta="$1"
+  local root="" container="" tools=""
+  {
+    IFS= read -r root || true
+    IFS= read -r container || true
+    IFS= read -r tools || true
+  } < "${meta}"
+
+  if [[ -n "${container}" ]]; then
+    local managed
+    managed="$(docker inspect -f '{{index .Config.Labels "shimmer.managed"}}' "${container}" 2>/dev/null || true)"
+    if [[ "${managed}" == "true" ]]; then
+      docker rm -f "${container}" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  rm -f "${meta}"
+}
+
+cmd_down() {
+  local all=0 dir_arg=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --all)
+        all=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for down: $1"
+        ;;
+      *)
+        [[ -z "${dir_arg}" ]] || die "unexpected argument: $1"
+        dir_arg="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if (( all == 1 )); then
+    [[ -z "${dir_arg}" ]] || die "cannot specify both --all and a directory"
+    local meta
+    if [[ -d "${PROJECTS_DIR}" ]]; then
+      for meta in "${PROJECTS_DIR}"/*; do
+        [[ -f "${meta}" ]] || continue
+        remove_project_meta "${meta}"
+      done
+    fi
+    rebuild_shims
+    return 0
+  fi
+
+  local dir meta=""
+  if [[ -n "${dir_arg}" ]]; then
+    [[ -d "${dir_arg}" ]] || die "directory not found: ${dir_arg}"
+    dir="$(cd "${dir_arg}" && pwd -P)"
+    local exact_meta="${PROJECTS_DIR}/$(project_id_for "${dir}")"
+    if [[ -f "${exact_meta}" ]]; then
+      meta="${exact_meta}"
+    fi
+  else
+    dir="$(pwd -P)"
+    meta="$(find_project_meta_for_dir "${dir}")"
+  fi
+  if [[ -n "${meta}" ]]; then
+    remove_project_meta "${meta}"
+  else
+    # Clean up any managed container for dir even if its metadata file was already removed.
+    local container managed
+    container="$(project_id_for "${dir}")"
+    managed="$(docker inspect -f '{{index .Config.Labels "shimmer.managed"}}' "${container}" 2>/dev/null || true)"
+    if [[ "${managed}" == "true" ]]; then
+      docker rm -f "${container}" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  rebuild_shims
+}
+
+cmd_ls() {
+  local found=0 meta root container tools status
+  if [[ -d "${PROJECTS_DIR}" ]]; then
+    for meta in "${PROJECTS_DIR}"/*; do
+      [[ -f "${meta}" ]] || continue
+      {
+        IFS= read -r root || true
+        IFS= read -r container || true
+        IFS= read -r tools || true
+      } < "${meta}"
+
+      if (( found == 0 )); then
+        printf '%-40s %-30s %-10s %s\n' "PROJECT" "CONTAINER" "STATUS" "TOOLS"
+        found=1
+      fi
+
+      status="$(docker inspect -f '{{.State.Status}}' "${container}" 2>/dev/null || printf 'missing')"
+      printf '%-40s %-30s %-10s %s\n' "${root}" "${container}" "${status}" "${tools}"
+    done
+  fi
+
+  if (( found == 0 )); then
+    printf 'No active shimmer projects.\n'
+  fi
+}
+
+cmd_env() {
+  printf 'export PATH="%s:${PATH}"\n' "${SHIM_DIR}"
+}
+
+main() {
+  local cmd="${1:-help}"
+  if (( $# > 0 )); then
+    shift
+  fi
+
+  case "${cmd}" in
+    up)
+      cmd_up "$@"
+      ;;
+    down)
+      cmd_down "$@"
+      ;;
+    attach)
+      cmd_attach "$@"
+      ;;
+    ls|list)
+      cmd_ls "$@"
+      ;;
+    env)
+      cmd_env "$@"
+      ;;
+    -v|--version|version)
+      printf 'shimmer %s\n' "${VERSION}"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "unknown command: ${cmd} (run 'shimmer help' for usage)"
+      ;;
+  esac
+}
+
+main "$@"
