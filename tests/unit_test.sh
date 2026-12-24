@@ -70,7 +70,7 @@ case "${cmd}" in
       case "$1" in
         -f) dockerfile="$2"; shift 2 ;;
         -t) tag="$2"; shift 2 ;;
-        --build-arg) shift 2 ;;
+        --build-arg|--secret) shift 2 ;;
         *) context="$1"; shift ;;
       esac
     done
@@ -214,6 +214,32 @@ EOF
 
   teardown_env
   pass "up default Dockerfile and idempotency"
+}
+
+test_up_proxy_ca_secret() {
+  setup_env
+  local proj="${TMP_DIR}/proxy-app"
+  local ca_file="${TMP_DIR}/proxy-ca.crt"
+  mkdir -p "${proj}"
+  cat > "${proj}/Dockerfile" <<'EOF'
+FROM alpine:3.20
+LABEL shimmer.tools="mytool"
+EOF
+  printf 'dummy-ca\n' > "${ca_file}"
+
+  : > "${MOCK_LOG}"
+  SHIMMER_PROXY_CA="${ca_file}" "${SHIMMER}" up "${proj}"
+  local log
+  log="$(cat "${MOCK_LOG}")"
+  assert_contains "${log}" "--secret id=proxy_ca,src=${ca_file}" "passes proxy_ca secret when CA file exists"
+
+  : > "${MOCK_LOG}"
+  SHIMMER_PROXY_CA="${TMP_DIR}/missing-ca.crt" "${SHIMMER}" up "${proj}"
+  log="$(cat "${MOCK_LOG}")"
+  assert_not_contains "${log}" "--secret" "omits --secret when CA file does not exist"
+
+  teardown_env
+  pass "optional proxy_ca BuildKit secret"
 }
 
 test_up_dockerfile_paths() {
@@ -451,6 +477,7 @@ EOF
 }
 
 test_up_default_and_idempotency
+test_up_proxy_ca_secret
 test_up_dockerfile_paths
 test_dispatch_resolution_and_nested_projects
 test_shared_shims_and_down

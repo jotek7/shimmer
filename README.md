@@ -83,6 +83,19 @@ Outside the project directory, `node -v` falls back to the host `node`, and `psq
 - `shimmer up ./my-app` — uses `./my-app/Dockerfile` with `./my-app` as the project root and build context.
 - `shimmer up docker/dev.Dockerfile` — uses `docker/dev.Dockerfile` with the current directory as the project root and build context. Pass `-C <dir>` to override the project root.
 
+### Proxy CA
+
+If `/usr/local/share/ca-certificates/proxy-ca.crt` exists (or the path in `SHIMMER_PROXY_CA`), `shimmer up` passes it to `docker build` as the BuildKit secret `proxy_ca`. If the file does not exist, `shimmer up` omits `--secret`.
+
+To trust the proxy CA during image builds without affecting other hosts, add this step to your `Dockerfile`:
+
+```dockerfile
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    if [ -f /run/secrets/proxy_ca ]; then \
+      cp /run/secrets/proxy_ca /usr/local/share/ca-certificates/proxy-ca.crt && update-ca-certificates; \
+    fi
+```
+
 ## How It Works
 
 `shimmer` is one standalone Bash script that acts as both the CLI and the shim dispatcher:

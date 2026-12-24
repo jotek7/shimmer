@@ -360,6 +360,10 @@ cmd_up() {
       build_args+=(--build-arg "${proxy_var}=${!proxy_var}")
     fi
   done
+  local proxy_ca="${SHIMMER_PROXY_CA:-/usr/local/share/ca-certificates/proxy-ca.crt}"
+  if [[ -f "${proxy_ca}" ]]; then
+    build_args+=(--secret "id=proxy_ca,src=${proxy_ca}")
+  fi
   build_args+=("${dir}")
 
   "${build_args[@]}"
